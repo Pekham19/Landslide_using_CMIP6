@@ -1,0 +1,109 @@
+import geopandas as gpd
+import rasterio
+from rasterio.features import rasterize
+from rasterio.transform import from_origin
+from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import gaussian_filter
+import numpy as np
+import matplotlib.pyplot as plt
+
+# =====================================================
+# INPUT FILES
+# =====================================================
+
+fault_shp = r"Himachal_faults.shp"
+dem_file  = r"dem_fill.tif"
+
+out_distance = "Distance_to_Faults.tif"
+out_density  = "Fault_Density.tif"
+
+# =====================================================
+# READ DEM
+# =====================================================
+
+with rasterio.open(dem_file) as dem:
+    dem_meta = dem.meta.copy()
+    transform = dem.transform
+    crs = dem.crs
+    width = dem.width
+    height = dem.height
+    cellsize = abs(transform.a)
+
+# =====================================================
+# READ FAULTS
+# =====================================================
+
+faults = gpd.read_file(fault_shp)
+
+if faults.crs != crs:
+    faults = faults.to_crs(crs)
+
+# =====================================================
+# RASTERIZE FAULTS
+# =====================================================
+
+fault_raster = rasterize(
+    [(geom, 1) for geom in faults.geometry],
+    out_shape=(height, width),
+    transform=transform,
+    fill=0,
+    dtype=np.uint8
+)
+
+# =====================================================
+# DISTANCE TO FAULTS
+# =====================================================
+
+distance_pixels = distance_transform_edt(1 - fault_raster)
+
+distance_meters = distance_pixels * cellsize
+
+# =====================================================
+# SAVE DISTANCE RASTER
+# =====================================================
+
+meta = dem_meta.copy()
+meta.update(dtype='float32', count=1)
+
+with rasterio.open(out_distance, 'w', **meta) as dst:
+    dst.write(distance_meters.astype(np.float32), 1)
+
+print("Distance raster saved")
+
+# =====================================================
+# FAULT DENSITY
+# =====================================================
+# Kernel density style density map
+# Similar to figure (c)
+# =====================================================
+
+fault_float = fault_raster.astype(float)
+
+sigma = 20
+
+density = gaussian_filter(fault_float, sigma=sigma)
+
+# Convert to km/km² approximation
+density = density * (1000 / cellsize)
+
+with rasterio.open(out_density, 'w', **meta) as dst:
+    dst.write(density.astype(np.float32), 1)
+
+print("Density raster saved")
+
+# =====================================================
+# PLOT
+# =====================================================
+
+fig, ax = plt.subplots(1, 2, figsize=(12, 6))
+
+im1 = ax[0].imshow(distance_meters, cmap='turbo')
+ax[0].set_title("Distance to Faults (m)")
+plt.colorbar(im1, ax=ax[0], shrink=0.7)
+
+im2 = ax[1].imshow(density, cmap='rainbow')
+ax[1].set_title("Fault Density")
+plt.colorbar(im2, ax=ax[1], shrink=0.7)
+
+plt.tight_layout()
+plt.show()
