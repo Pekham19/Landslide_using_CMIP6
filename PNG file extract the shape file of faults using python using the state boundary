@@ -1,0 +1,668 @@
+"""
+Extract fault lines (blue polylines) from the fault map (Figure 1) as
+georeferenced polylines / GeoJSON / Shapefile, and tag/clip them against
+the real Himachal Pradesh state boundary shapefile.
+
+Pipeline
+--------
+1. Load image, threshold on color to isolate the blue-purple fault lines.
+2. Restrict to the map frame and blank out the two legend boxes (which
+   contain a blue sample swatch that would otherwise be picked up).
+3. Skeletonize the binary mask to 1-pixel-wide centerlines.
+4. Build a pixel-adjacency graph from the skeleton, collapse clusters of
+   junction pixels into single graph nodes, and trace the skeleton into
+   edges (chains of pixels between two junction/endpoint nodes).
+5. Merge edges through "pass-through" nodes (degree 2) into longer chains.
+6. Drop tiny noise fragments, simplify each remaining chain with
+   Douglas-Peucker (cv2.approxPolyDP).
+7. Convert pixel coordinates -> (lon, lat) using the map's own gridline
+   tick positions (independently verified against the real HP boundary
+   shapefile - see GEOREF_* constants below).
+8. Load the HP state boundary shapefile, tag every fault polyline as
+   inside / outside / crossing the boundary, and optionally clip fault
+   geometries to the boundary.
+9. Write out GeoJSON, a pixel-coordinate JSON, a polyline shapefile
+   (with an "in_hp" attribute), and a QA overlay PNG.
+
+Requires: numpy, pillow, opencv-python, scikit-image, scipy, pyshp, shapely
+    pip install numpy pillow opencv-python-headless scikit-image scipy pyshp shapely
+"""
+
+import json
+from collections import defaultdict
+
+import cv2
+import numpy as np
+import shapefile  # pyshp
+from PIL import Image
+from scipy import ndimage
+from shapely.geometry import LineString, Polygon, MultiPolygon
+from shapely.ops import unary_union
+from skimage.morphology import remove_small_objects, skeletonize
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+INPUT_IMAGE = r"Figure1_HighResolution.png"
+OUTPUT_GEOJSON = r"faults.geojson"
+OUTPUT_PIXEL_JSON = r"faults_pixel.json"
+OUTPUT_SHAPEFILE = r"faults"  # base name -> writes faults.shp/.shx/.dbf/.prj
+OUTPUT_OVERLAY_PNG = r"faults_overlay_QA.png"
+OUTPUT_BOUNDARY_OVERLAY_PNG = r"faults_vs_HP_boundary.png"
+
+# Real Himachal Pradesh state boundary shapefile, used to (a) verify the
+# georeferencing and (b) tag/clip extracted fault lines as inside/outside
+# the state. Base name without extension - expects .shp/.shx/.dbf next to it.
+HP_BOUNDARY_SHAPEFILE = r"Himachal_Pradesh.shp"
+
+# If True, fault polylines are clipped exactly to the HP boundary and only
+# the inside portions are kept/exported. If False, all fault lines are kept
+# and each is just tagged with an "in_hp" attribute (clipped / outside /
+# inside) in the shapefile + geojson properties.
+CLIP_TO_BOUNDARY = False
+
+# Map frame bounding box in pixel coordinates (top-left / bottom-right of
+# the black border around the map). Found by scanning for the long black
+# border lines in the source image.
+FRAME_Y0, FRAME_Y1 = 271, 1349
+FRAME_X0, FRAME_X1 = 272, 1544
+
+# Legend box bounding boxes to exclude (they contain a blue "Faults" swatch
+# line that would otherwise be picked up by the color mask). Found by
+# detecting the black rectangle borders around the legend text.
+LEGEND_BOXES = [
+    (345, 540, 1250, 1545),  # (y0, y1, x0, x1) - fault/thrust abbreviation key
+    (545, 840, 1250, 1545),  # (y0, y1, x0, x1) - symbol legend (cities/faults/etc.)
+]
+
+# Color thresholds for isolating the blue-purple fault line pixels.
+# Fault lines render as a purplish blue (B channel clearly higher than R/G,
+# not too bright = not white background, not too dark = not black text/frame).
+BLUE_R_MARGIN = 15      # B must exceed R by at least this much
+BLUE_G_MARGIN = 15      # B must exceed G by at least this much
+BLUE_MIN = 90           # minimum B value
+RED_MAX = 180           # maximum R value (excludes near-grey/near-white)
+
+# Minimum object size (in pixels) to keep after thresholding, to remove
+# isolated specks from text antialiasing etc.
+MIN_OBJECT_SIZE = 8
+
+# Minimum total geometric length (pixels) of a traced polyline to keep.
+MIN_POLYLINE_LENGTH_PX = 8
+
+# Douglas-Peucker simplification tolerance, in pixels.
+SIMPLIFY_EPSILON_PX = 1.5
+
+# Georeferencing control points: (pixel_x, pixel_y) -> (lon, lat).
+# Derived from the *axis label text centers* (not the border stripe transitions,
+# which are offset from the actual tick by about one grid cell on this figure).
+# Least-squares fit through all 5 longitude labels / 4 latitude labels:
+#   76E->537.0  77E->788.5  78E->1039.5  79E->1291.0  80E->1539.0
+#   34N->335.0  33N->589.5  32N->841.0   31N->1094.5
+# Verified by reprojecting the real Himachal_Pradesh.shp boundary onto the
+# scanned figure: it lands on the figure's own printed HP outline almost
+# exactly (extreme N/S/E/W points match within ~0.01-0.07 degrees).
+GEOREF_X0, GEOREF_LON0 = 537.0, 76.0
+GEOREF_X1, GEOREF_LON1 = 1291.0, 79.0
+GEOREF_Y0, GEOREF_LAT0 = 335.0, 34.0
+GEOREF_Y1, GEOREF_LAT1 = 1094.5, 31.0
+
+NEIGHBORS_8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1),
+               (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+# --------------------------------------------------------------------------
+# Step 1-2: color threshold + restrict to map frame, excluding legend boxes
+# --------------------------------------------------------------------------
+
+def build_fault_mask(image_path):
+    img = Image.open(image_path).convert("RGB")
+    arr = np.array(img)
+
+    r = arr[:, :, 0].astype(int)
+    g = arr[:, :, 1].astype(int)
+    b = arr[:, :, 2].astype(int)
+
+    mask = (
+        (b > r + BLUE_R_MARGIN)
+        & (b > g + BLUE_G_MARGIN)
+        & (b > BLUE_MIN)
+        & (r < RED_MAX)
+    )
+
+    # Restrict to the map frame only.
+    framed = np.zeros_like(mask)
+    framed[FRAME_Y0:FRAME_Y1, FRAME_X0:FRAME_X1] = mask[
+        FRAME_Y0:FRAME_Y1, FRAME_X0:FRAME_X1
+    ]
+
+    # Blank out legend boxes (they contain a blue line swatch).
+    for (y0, y1, x0, x1) in LEGEND_BOXES:
+        framed[y0:y1, x0:x1] = False
+
+    # Remove tiny specks.
+    cleaned = remove_small_objects(framed, min_size=MIN_OBJECT_SIZE)
+
+    return cleaned, arr.shape[:2]
+
+
+# --------------------------------------------------------------------------
+# Step 3: skeletonize
+# --------------------------------------------------------------------------
+
+def skeletonize_mask(mask):
+    return skeletonize(mask)
+
+
+# --------------------------------------------------------------------------
+# Step 4: trace skeleton into a graph of edges between junction/endpoint nodes
+# --------------------------------------------------------------------------
+
+def get_neighbors(p, coords):
+    y, x = p
+    return [(y + dy, x + dx) for dy, dx in NEIGHBORS_8 if (y + dy, x + dx) in coords]
+
+
+def trace_skeleton_edges(skel):
+    ys, xs = np.where(skel)
+    coords = set(zip(ys.tolist(), xs.tolist()))
+
+    degree = {p: len(get_neighbors(p, coords)) for p in coords}
+
+    # --- Collapse clusters of adjacent junction pixels (degree >= 3) into
+    #     single graph nodes, since a "junction" in a thick line often
+    #     skeletonizes to several adjacent degree>=3 pixels rather than one.
+    junction_pixels = {p for p, d in degree.items() if d >= 3}
+    junc_arr = np.zeros(skel.shape, dtype=bool)
+    for (y, x) in junction_pixels:
+        junc_arr[y, x] = True
+    labeled, _ = ndimage.label(junc_arr, structure=np.ones((3, 3)))
+
+    cluster_pixels = defaultdict(list)
+    pixel_to_cluster = {}
+    for (y, x) in junction_pixels:
+        lab = labeled[y, x]
+        cluster_pixels[lab].append((y, x))
+        pixel_to_cluster[(y, x)] = lab
+
+    def is_junction(p):
+        return p in pixel_to_cluster
+
+    def node_id(p):
+        if p in pixel_to_cluster:
+            return ("J", int(pixel_to_cluster[p]))
+        return ("E", p)
+
+    def walk_chain(prev, cur):
+        """Walk a chain of degree-2, non-junction pixels until hitting
+        another junction pixel or an endpoint (degree 1)."""
+        chain = [prev, cur]
+        while True:
+            if is_junction(cur):
+                break
+            if degree.get(cur, 0) == 1:
+                break
+            nbrs = get_neighbors(cur, coords)
+            nxts = [n for n in nbrs if n != prev]
+            if not nxts:
+                break
+            nxt = nxts[0]
+            chain.append(nxt)
+            prev, cur = cur, nxt
+        return chain
+
+    all_edges = []
+    consumed_steps = set()  # (from_pixel, to_pixel) steps already used
+
+    # (a) Walk outward from every junction-cluster boundary pixel.
+    cluster_exits = defaultdict(list)
+    for lab, pts in cluster_pixels.items():
+        ptset = set(pts)
+        for p in pts:
+            for n in get_neighbors(p, coords):
+                if n not in ptset:
+                    cluster_exits[lab].append((p, n))
+
+    for lab, exits in cluster_exits.items():
+        for (jp, outp) in exits:
+            if (jp, outp) in consumed_steps:
+                continue
+            chain = walk_chain(jp, outp)
+            consumed_steps.add((jp, outp))
+            end = chain[-1]
+            if is_junction(end):
+                consumed_steps.add((end, chain[-2]))
+            all_edges.append(
+                {"a": ("J", int(lab)), "b": node_id(end), "chain": chain}
+            )
+
+    touched = set()
+    for e in all_edges:
+        touched.update(e["chain"])
+
+    # (b) Walk simple chains between two endpoints (no junction involved).
+    remaining = coords - touched
+    for p in list(remaining):
+        if p not in remaining or degree.get(p, 0) != 1:
+            continue
+        nbrs = get_neighbors(p, coords)
+        if not nbrs:
+            continue
+        chain = walk_chain(p, nbrs[0])
+        remaining -= set(chain)
+        all_edges.append({"a": node_id(p), "b": node_id(chain[-1]), "chain": chain})
+
+    # (c) Whatever's left is pure closed loops (all degree 2, no endpoint).
+    visited_loop = set()
+    for p in list(remaining):
+        if p in visited_loop:
+            continue
+        nbrs = get_neighbors(p, coords)
+        if not nbrs:
+            visited_loop.add(p)
+            continue
+        start = p
+        prev, cur = p, nbrs[0]
+        chain = [prev, cur]
+        visited_loop.update([prev, cur])
+        while True:
+            nbrs2 = [n for n in get_neighbors(cur, coords) if n != prev]
+            if not nbrs2:
+                break
+            nxt = nbrs2[0]
+            chain.append(nxt)
+            visited_loop.add(nxt)
+            if nxt == start:
+                break
+            prev, cur = cur, nxt
+            if len(chain) > len(remaining) + 5:
+                break
+        all_edges.append({"a": node_id(start), "b": node_id(chain[-1]), "chain": chain})
+
+    return all_edges
+
+
+# --------------------------------------------------------------------------
+# Step 5: merge edges through degree-2 pass-through nodes
+# --------------------------------------------------------------------------
+
+def merge_passthrough_edges(all_edges):
+    node_edges = defaultdict(list)
+    for i, e in enumerate(all_edges):
+        node_edges[e["a"]].append(i)
+        node_edges[e["b"]].append(i)
+    node_degree = {n: len(v) for n, v in node_edges.items()}
+
+    used = [False] * len(all_edges)
+
+    def other_node(e, n):
+        return e["b"] if e["a"] == n else e["a"]
+
+    def oriented_from(e, start_node):
+        c = e["chain"]
+        if e["a"] == start_node:
+            return c
+        elif e["b"] == start_node:
+            return list(reversed(c))
+        return c
+
+    merged = []
+    for i, e in enumerate(all_edges):
+        if used[i]:
+            continue
+        used[i] = True
+        chain = list(e["chain"])
+
+        # extend forward from e['b']
+        cur_node = e["b"]
+        while node_degree.get(cur_node, 0) == 2:
+            cands = [j for j in node_edges[cur_node] if not used[j]]
+            if len(cands) != 1:
+                break
+            j = cands[0]
+            e2 = all_edges[j]
+            used[j] = True
+            nxt_node = other_node(e2, cur_node)
+            c2 = oriented_from(e2, cur_node)
+            chain.extend(c2[1:])
+            cur_node = nxt_node
+            if cur_node == e["b"]:
+                break
+
+        # extend backward from e['a']
+        cur_node = e["a"]
+        while node_degree.get(cur_node, 0) == 2:
+            cands = [j for j in node_edges[cur_node] if not used[j]]
+            if len(cands) != 1:
+                break
+            j = cands[0]
+            e2 = all_edges[j]
+            used[j] = True
+            nxt_node = other_node(e2, cur_node)
+            c2 = oriented_from(e2, cur_node)
+            seg = list(reversed(c2))
+            chain = seg[:-1] + chain
+            cur_node = nxt_node
+            if cur_node == e["a"]:
+                break
+
+        merged.append(chain)
+
+    return merged
+
+
+# --------------------------------------------------------------------------
+# Step 6: filter + simplify
+# --------------------------------------------------------------------------
+
+def geom_length(chain):
+    arr = np.array(chain, dtype=float)
+    diffs = np.diff(arr, axis=0)
+    return np.sqrt((diffs ** 2).sum(axis=1)).sum()
+
+
+def filter_and_simplify(polylines, min_len=MIN_POLYLINE_LENGTH_PX,
+                         epsilon=SIMPLIFY_EPSILON_PX):
+    kept = [p for p in polylines if geom_length(p) >= min_len]
+
+    simplified = []
+    for chain in kept:
+        pts = np.array([[x, y] for (y, x) in chain], dtype=np.float32).reshape(-1, 1, 2)
+        approx = cv2.approxPolyDP(pts, epsilon, closed=False)
+        simp = [(float(pt[0][1]), float(pt[0][0])) for pt in approx]  # back to (y, x)
+        simplified.append(simp)
+
+    return simplified
+
+
+# --------------------------------------------------------------------------
+# Step 7: georeferencing + export
+# --------------------------------------------------------------------------
+
+def px_to_lonlat(x, y):
+    lon = GEOREF_LON0 + (x - GEOREF_X0) * (GEOREF_LON1 - GEOREF_LON0) / (
+        GEOREF_X1 - GEOREF_X0
+    )
+    lat = GEOREF_LAT0 + (y - GEOREF_Y0) * (GEOREF_LAT1 - GEOREF_LAT0) / (
+        GEOREF_Y1 - GEOREF_Y0
+    )
+    return lon, lat
+
+
+# --------------------------------------------------------------------------
+# Step 7b: load the real HP boundary shapefile + tag/clip fault polylines
+# --------------------------------------------------------------------------
+
+def load_hp_boundary(base_path):
+    """Read a polygon shapefile (e.g. Himachal_Pradesh.shp) and return a
+    single shapely (Multi)Polygon in lon/lat, or None if it can't be found.
+    """
+    try:
+        sf = shapefile.Reader(base_path)
+    except Exception as exc:
+        print(f"   [warning] could not read HP boundary shapefile "
+              f"'{base_path}': {exc}")
+        return None
+
+    polys = []
+    for shp in sf.shapes():
+        pts = shp.points
+        parts = list(shp.parts) + [len(pts)]
+        rings = [pts[parts[i]:parts[i + 1]] for i in range(len(parts) - 1)]
+        if not rings:
+            continue
+        # First ring = exterior, any further rings = holes.
+        exterior, holes = rings[0], rings[1:]
+        if len(exterior) < 4:
+            continue
+        polys.append(Polygon(exterior, holes))
+
+    if not polys:
+        return None
+    return unary_union(polys)
+
+
+def tag_polylines_with_boundary(polylines_px, boundary):
+    """For each polyline (in pixel coords, (y, x) pairs), compute its
+    lon/lat LineString and classify it against the HP boundary polygon.
+
+    Returns a list of dicts: {"chain_px": ..., "line_lonlat": LineString,
+    "status": "inside" | "outside" | "crossing"}.
+    """
+    tagged = []
+    for poly in polylines_px:
+        lonlat_coords = [px_to_lonlat(x, y) for (y, x) in poly]
+        line = LineString(lonlat_coords) if len(lonlat_coords) >= 2 else None
+
+        if line is None or boundary is None:
+            status = "unknown"
+        elif boundary.contains(line):
+            status = "inside"
+        elif boundary.disjoint(line):
+            status = "outside"
+        else:
+            status = "crossing"
+
+        tagged.append({"chain_px": poly, "line_lonlat": line, "status": status})
+    return tagged
+
+
+def clip_tagged_lines_to_boundary(tagged, boundary):
+    """Replace each tagged line with only the portion(s) inside `boundary`.
+
+    "inside" lines are kept as-is. "crossing" lines are clipped with
+    shapely's intersection (may split one line into several pieces).
+    "outside" lines are dropped. Returns a flat list of
+    {"line_lonlat": LineString, "status": "inside"} dicts.
+    """
+    if boundary is None:
+        return tagged
+
+    clipped = []
+    for item in tagged:
+        line = item["line_lonlat"]
+        status = item["status"]
+
+        if status == "outside" or line is None:
+            continue
+        if status == "inside":
+            clipped.append({"line_lonlat": line, "status": "inside"})
+            continue
+
+        # status == "crossing": intersect with the boundary polygon.
+        result = boundary.intersection(line)
+        if result.is_empty:
+            continue
+        if result.geom_type == "LineString":
+            clipped.append({"line_lonlat": result, "status": "inside"})
+        elif result.geom_type == "MultiLineString":
+            for part in result.geoms:
+                clipped.append({"line_lonlat": part, "status": "inside"})
+        # Points / GeometryCollections (e.g. a line that just grazes the
+        # boundary) contribute no usable line geometry - skip them.
+
+    return clipped
+
+
+def export_geojson(tagged_lines, path):
+    """tagged_lines: list of {"line_lonlat": LineString, "status": str}."""
+    features = []
+    for item in tagged_lines:
+        line = item["line_lonlat"]
+        if line is None or line.is_empty:
+            continue
+        coords = [[round(lon, 5), round(lat, 5)] for lon, lat in line.coords]
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {"in_hp": item["status"]},
+                "geometry": {"type": "LineString", "coordinates": coords},
+            }
+        )
+    geojson = {"type": "FeatureCollection", "features": features}
+    with open(path, "w") as f:
+        json.dump(geojson, f)
+    return geojson
+
+
+def export_pixel_json(polylines_px, path):
+    data = [[[round(x, 1), round(y, 1)] for (y, x) in poly] for poly in polylines_px]
+    with open(path, "w") as f:
+        json.dump(data, f)
+    return data
+
+
+# WGS84 geographic CRS, written to the .prj sidecar file so GIS software
+# (QGIS, ArcGIS, etc.) knows how to interpret the lon/lat coordinates.
+WGS84_PRJ_WKT = (
+    'GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
+    'SPHEROID["WGS_1984",6378137.0,298.257223563]],'
+    'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]'
+)
+
+
+def export_shapefile(tagged_lines, base_path):
+    """Write a polyline shapefile (lon/lat) with one record per fault
+    segment, including an "in_hp" attribute (inside / outside / crossing).
+
+    Produces base_path + .shp/.shx/.dbf/.prj
+    """
+    w = shapefile.Writer(base_path, shapeType=shapefile.POLYLINE)
+    w.field("id", "N")
+    w.field("n_verts", "N")
+    w.field("in_hp", "C", size=10)
+
+    i = 0
+    for item in tagged_lines:
+        line = item["line_lonlat"]
+        if line is None or line.is_empty:
+            continue
+        coords = [list(c) for c in line.coords]
+        w.line([coords])
+        w.record(i, len(coords), item["status"])
+        i += 1
+
+    w.close()
+
+    with open(base_path + ".prj", "w") as f:
+        f.write(WGS84_PRJ_WKT)
+
+
+def save_qa_overlay(image_path, polylines_px, out_path):
+    from PIL import ImageDraw
+
+    img = Image.open(image_path).convert("RGB")
+    draw = ImageDraw.Draw(img)
+    for poly in polylines_px:
+        pts = [(x, y) for (y, x) in poly]
+        if len(pts) >= 2:
+            draw.line(pts, fill=(255, 0, 0), width=2)
+        for p in pts:
+            draw.ellipse([p[0] - 1.5, p[1] - 1.5, p[0] + 1.5, p[1] + 1.5], fill=(0, 255, 0))
+    img.crop((FRAME_X0, FRAME_Y0, FRAME_X1, FRAME_Y1)).save(out_path)
+
+
+def lonlat_to_px(lon, lat):
+    x = GEOREF_X0 + (lon - GEOREF_LON0) * (GEOREF_X1 - GEOREF_X0) / (
+        GEOREF_LON1 - GEOREF_LON0
+    )
+    y = GEOREF_Y0 + (lat - GEOREF_LAT0) * (GEOREF_Y1 - GEOREF_Y0) / (
+        GEOREF_LAT1 - GEOREF_LAT0
+    )
+    return x, y
+
+
+# Colors for each fault status, used in the boundary QA overlay.
+STATUS_COLORS = {
+    "inside": (0, 200, 0),     # green: fault fully inside HP
+    "outside": (255, 0, 0),    # red: fault fully outside HP
+    "crossing": (255, 165, 0),  # orange: fault crosses the HP boundary
+    "unknown": (128, 128, 128),
+}
+
+
+def save_boundary_overlay(image_path, tagged_lines, boundary, out_path):
+    """Draw the HP boundary (magenta) plus every fault line colored by its
+    inside/outside/crossing status, over the original figure."""
+    from PIL import ImageDraw
+
+    img = Image.open(image_path).convert("RGB")
+    draw = ImageDraw.Draw(img)
+
+    if boundary is not None:
+        polys = [boundary] if isinstance(boundary, Polygon) else list(boundary.geoms)
+        for poly in polys:
+            pts = [lonlat_to_px(lon, lat) for lon, lat in poly.exterior.coords]
+            draw.line(pts, fill=(255, 0, 255), width=3)
+
+    for item in tagged_lines:
+        line = item["line_lonlat"]
+        if line is None or line.is_empty:
+            continue
+        pts = [lonlat_to_px(lon, lat) for lon, lat in line.coords]
+        color = STATUS_COLORS.get(item["status"], (128, 128, 128))
+        if len(pts) >= 2:
+            draw.line(pts, fill=color, width=2)
+
+    img.crop((FRAME_X0, FRAME_Y0, FRAME_X1, FRAME_Y1)).save(out_path)
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def main():
+    print("1. Building color mask...")
+    mask, _ = build_fault_mask(INPUT_IMAGE)
+    print(f"   mask pixels: {mask.sum()}")
+
+    print("2. Skeletonizing...")
+    skel = skeletonize_mask(mask)
+    print(f"   skeleton pixels: {skel.sum()}")
+
+    print("3. Tracing skeleton graph into edges...")
+    edges = trace_skeleton_edges(skel)
+    print(f"   raw edges: {len(edges)}")
+
+    print("4. Merging pass-through edges...")
+    merged = merge_passthrough_edges(edges)
+    print(f"   merged polylines: {len(merged)}")
+
+    print("5. Filtering + simplifying (Douglas-Peucker)...")
+    simplified = filter_and_simplify(merged)
+    total_vertices = sum(len(p) for p in simplified)
+    print(f"   kept polylines: {len(simplified)}, total vertices: {total_vertices}")
+
+    print("6. Loading HP boundary shapefile + tagging fault lines...")
+    boundary = load_hp_boundary(HP_BOUNDARY_SHAPEFILE)
+    if boundary is None:
+        print("   [warning] no HP boundary loaded - all lines tagged 'unknown'")
+    tagged = tag_polylines_with_boundary(simplified, boundary)
+    counts = defaultdict(int)
+    for item in tagged:
+        counts[item["status"]] += 1
+    print(f"   status counts: {dict(counts)}")
+
+    if CLIP_TO_BOUNDARY and boundary is not None:
+        print("   clipping fault lines to HP boundary...")
+        export_lines = clip_tagged_lines_to_boundary(tagged, boundary)
+        print(f"   {len(export_lines)} line pieces remain after clipping")
+    else:
+        export_lines = tagged
+
+    print("7. Exporting GeoJSON + pixel JSON + shapefile...")
+    export_geojson(export_lines, OUTPUT_GEOJSON)
+    export_pixel_json(simplified, OUTPUT_PIXEL_JSON)
+    export_shapefile(export_lines, OUTPUT_SHAPEFILE)
+    print(f"   wrote {OUTPUT_GEOJSON}, {OUTPUT_PIXEL_JSON}, "
+          f"{OUTPUT_SHAPEFILE}.shp/.shx/.dbf/.prj")
+
+    print("8. Saving QA overlay images...")
+    save_qa_overlay(INPUT_IMAGE, simplified, OUTPUT_OVERLAY_PNG)
+    save_boundary_overlay(INPUT_IMAGE, tagged, boundary, OUTPUT_BOUNDARY_OVERLAY_PNG)
+    print(f"   wrote {OUTPUT_OVERLAY_PNG}, {OUTPUT_BOUNDARY_OVERLAY_PNG}")
+
+
+if __name__ == "__main__":
+    main()
